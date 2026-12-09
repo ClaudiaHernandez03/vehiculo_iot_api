@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 
+from auth_utils import hash_password, verify_password, generate_session_token
 from database import Database
 from demo_manager import DemoManager
 from exceptions import ExceptionManager
@@ -366,95 +367,448 @@ def registrar_auditoria_rbac(payload: dict = Body(...)):
 
 
 # ==============================================================================
-# 6.C AUTENTICACIÓN, SESIONES Y ROLES (ACTIVIDAD 4.3 · LOGIN RBAC MULTIUSUARIO)
+# 6.C AUTENTICACIÓN, SESIONES Y GESTIÓN DE USUARIOS (ACTIVIDAD 4.3 · RBAC / BOLA)
 # ==============================================================================
+
+# Registro de sesiones activas en memoria con token criptográfico seguro
+ACTIVE_SESSIONS: dict[str, dict[str, Any]] = {}
+
+# Catálogo resiliente en memoria con hashes PBKDF2-HMAC-SHA256
+FALLBACK_USUARIOS: list[dict[str, Any]] = [
+    {
+        "id_usuario": 100,
+        "id_cliente": 100,
+        "nombre": "Administrador General (Empresa IoT)",
+        "username": "admin",
+        "correo": "admin@cat320-iot.mx",
+        "rol": "ADMIN",
+        "permisos": "CRUD Inventario, Clientes, Asignaciones, Editor DEMO Fábrica, Auditoría Global",
+        "password_hash": hash_password("admin123"),
+        "activo": 1,
+        "fecha_registro": "2026-11-10T00:00:00Z",
+    },
+    {
+        "id_usuario": 101,
+        "id_cliente": 101,
+        "nombre": "Claudia América Hernández (Comprador A)",
+        "username": "claudia",
+        "correo": "claudia.comprador@empresa-iot.mx",
+        "rol": "USUARIO",
+        "permisos": "Control Total y Monitoreo de Mis Vehículos (#1), Editor DEMO Propia (1-4 pasos)",
+        "password_hash": hash_password("claudia123"),
+        "activo": 1,
+        "fecha_registro": "2026-11-10T00:00:00Z",
+    },
+    {
+        "id_usuario": 102,
+        "id_cliente": 102,
+        "nombre": "Constructora Industrial del Centro (Comprador B)",
+        "username": "constructora",
+        "correo": "operaciones@constructora-centro.mx",
+        "rol": "USUARIO",
+        "permisos": "Control y Editor DEMO solo en sus unidades asignadas (Aislamiento BOLA/IDOR)",
+        "password_hash": hash_password("demo123"),
+        "activo": 1,
+        "fecha_registro": "2026-11-10T00:00:00Z",
+    },
+    {
+        "id_usuario": 103,
+        "id_cliente": 103,
+        "nombre": "Visitante Sala de Exhibición (Prospecto)",
+        "username": "invitado",
+        "correo": "exhibicion@cat320-iot.mx",
+        "rol": "INVITADO",
+        "permisos": "Catálogo Público y Prueba Temporal Exclusiva 60s",
+        "password_hash": hash_password("demo123"),
+        "activo": 1,
+        "fecha_registro": "2026-11-10T00:00:00Z",
+    },
+]
+
+
 @app.get("/api/auth/usuarios", tags=["Autenticación 4.3"])
 def listar_usuarios_login():
-    """Devuelve los perfiles de usuarios registrados en Amazon RDS para el login."""
+    """Devuelve los perfiles de usuarios registrados para el selector del login."""
     try:
         db.inicializar_esquema_rbac_admin()
-        rbac = db.obtener_estado_rbac_admin()
-        usuarios = rbac.get("usuarios", [])
+        usuarios = db.obtener_usuarios_admin()
     except Exception as e:
-        logger.warning(f"No se pudo consultar usuarios de RDS ({e}), usando catálogo de respaldo.")
-        usuarios = [
-            {"id_cliente": 100, "nombre": "Administrador General (Empresa IoT)", "correo": "admin@cat320-iot.mx", "rol": "ADMIN", "permisos": "CRUD Inventario, Clientes, Asignaciones, Editor DEMO Fábrica, Auditoría Global", "activo": 1},
-            {"id_cliente": 101, "nombre": "Claudia América Hernández (Comprador A)", "correo": "claudia.comprador@empresa-iot.mx", "rol": "USUARIO", "permisos": "Control Total y Monitoreo de Mis Vehículos (#1), Editor DEMO Propia (1-4 pasos)", "activo": 1},
-            {"id_cliente": 102, "nombre": "Constructora Industrial del Centro (Comprador B)", "correo": "operaciones@constructora-centro.mx", "rol": "USUARIO", "permisos": "Control y Editor DEMO solo en sus unidades asignadas (Aislamiento BOLA/IDOR)", "activo": 1},
-            {"id_cliente": 103, "nombre": "Visitante Sala de Exhibición (Prospecto)", "correo": "exhibicion@cat320-iot.mx", "rol": "INVITADO", "permisos": "Catálogo Público y Prueba Temporal Exclusiva 60s", "activo": 1}
-        ]
+        logger.warning(f"No se pudo consultar usuarios de RDS ({e}), usando catálogo resiliente.")
+        usuarios = [dict(u) for u in FALLBACK_USUARIOS]
+    
+    # Sanitizar quitando password_hash antes de enviar al cliente
+    usuarios_publicos = []
+    for u in usuarios:
+        c = dict(u)
+        c.pop("password_hash", None)
+        usuarios_publicos.append(c)
+
     return {
         "ok": True,
-        "usuarios": usuarios,
-        "roles_permitidos": ["ADMIN", "USUARIO", "INVITADO"]
+        "usuarios": usuarios_publicos,
+        "roles_permitidos": ["ADMIN", "USUARIO", "INVITADO"],
     }
 
 
 @app.post("/api/auth/login", tags=["Autenticación 4.3"])
 def autenticar_usuario(payload: dict = Body(...)):
-    """Inicia sesión autenticando al usuario (ADMIN, USUARIO o INVITADO) y registra
-    la evidencia en la bitácora de auditoría de Amazon RDS."""
-    correo = str(payload.get("correo") or "").strip().lower()
+    """Inicia sesión autenticando al usuario (ADMIN, USUARIO o INVITADO) con validación
+    estricta de credenciales, hash PBKDF2 y coincidencia obligatoria de rol."""
     rol_solicitado = str(payload.get("rol") or "").strip().upper()
+    identificador = str(
+        payload.get("username")
+        or payload.get("username_or_email")
+        or payload.get("correo")
+        or ""
+    ).strip()
+    password = str(payload.get("password") or "").strip()
 
+    if rol_solicitado not in ("ADMIN", "USUARIO", "INVITADO"):
+        raise HTTPException(status_code=400, detail="Debe seleccionar un rol válido (ADMIN, USUARIO o INVITADO).")
+
+    # 1. CASO INVITADO: Sesión temporal de exhibición
+    if rol_solicitado == "INVITADO":
+        usuario_invitado = {
+            "id_usuario": 103,
+            "id_cliente": 103,
+            "nombre": "Visitante Sala de Exhibición (Prospecto)",
+            "username": "invitado",
+            "correo": "exhibicion@cat320-iot.mx",
+            "rol": "INVITADO",
+            "permisos": "Catálogo Público y Prueba Temporal Exclusiva 60s (Orugas #1,#2,#3,#4 + Luz #10)",
+            "activo": 1,
+        }
+        token = generate_session_token()
+        ACTIVE_SESSIONS[token] = {
+            "usuario": usuario_invitado,
+            "login_time": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            db.registrar_auditoria_rbac(
+                actor=usuario_invitado["nombre"],
+                rol="INVITADO",
+                accion="LOGIN_INVITADO_TEMPORAL",
+                recurso="Cabina de Exhibición 60s",
+                resultado="200 OK · Acceso temporal concedido",
+            )
+        except Exception as e:
+            logger.warning(f"Auditoría RDS offline: {e}")
+
+        return {
+            "ok": True,
+            "mensaje": "Sesión temporal de invitado iniciada correctamente.",
+            "usuario": usuario_invitado,
+            "token_sesion": token,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    # 2. CASO ADMINISTRADOR / USUARIO: Validación obligatoria de credenciales
+    if not identificador:
+        raise HTTPException(status_code=400, detail="El nombre de usuario o correo electrónico es obligatorio.")
+    if not password:
+        raise HTTPException(status_code=400, detail="La contraseña es obligatoria.")
+
+    # Buscar usuario en Amazon RDS o en catálogo de respaldo
+    usuario_encontrado: Optional[dict[str, Any]] = None
     try:
         db.inicializar_esquema_rbac_admin()
-        rbac = db.obtener_estado_rbac_admin()
-        usuarios = rbac.get("usuarios", [])
+        usuario_encontrado = db.buscar_usuario_por_login(identificador)
     except Exception as e:
-        logger.warning(f"No se pudo consultar usuarios de RDS ({e}), usando catálogo de respaldo.")
-        usuarios = [
-            {"id_cliente": 100, "nombre": "Administrador General (Empresa IoT)", "correo": "admin@cat320-iot.mx", "rol": "ADMIN", "permisos": "CRUD Inventario, Clientes, Asignaciones, Editor DEMO Fábrica, Auditoría Global", "activo": 1},
-            {"id_cliente": 101, "nombre": "Claudia América Hernández (Comprador A)", "correo": "claudia.comprador@empresa-iot.mx", "rol": "USUARIO", "permisos": "Control Total y Monitoreo de Mis Vehículos (#1), Editor DEMO Propia (1-4 pasos)", "activo": 1},
-            {"id_cliente": 102, "nombre": "Constructora Industrial del Centro (Comprador B)", "correo": "operaciones@constructora-centro.mx", "rol": "USUARIO", "permisos": "Control y Editor DEMO solo en sus unidades asignadas (Aislamiento BOLA/IDOR)", "activo": 1},
-            {"id_cliente": 103, "nombre": "Visitante Sala de Exhibición (Prospecto)", "correo": "exhibicion@cat320-iot.mx", "rol": "INVITADO", "permisos": "Catálogo Público y Prueba Temporal Exclusiva 60s", "activo": 1}
-        ]
+        logger.warning(f"Error consultando usuario en RDS ({e}), buscando en fallback local.")
 
-    usuario_encontrado = None
-    if correo:
-        for u in usuarios:
-            if str(u.get("correo") or "").strip().lower() == correo:
-                usuario_encontrado = dict(u)
-                break
-
-    if not usuario_encontrado and rol_solicitado:
-        for u in usuarios:
-            if str(u.get("rol") or "").strip().upper() == rol_solicitado:
+    if not usuario_encontrado:
+        for u in FALLBACK_USUARIOS:
+            if (
+                str(u.get("username") or "").strip().lower() == identificador.lower()
+                or str(u.get("correo") or "").strip().lower() == identificador.lower()
+            ):
                 usuario_encontrado = dict(u)
                 break
 
     if not usuario_encontrado:
-        if rol_solicitado == "INVITADO" or "invitado" in correo or "exhibicion" in correo:
-            usuario_encontrado = {
-                "id_cliente": 103,
-                "nombre": "Visitante Sala de Exhibición (Prospecto)",
-                "correo": "exhibicion@cat320-iot.mx",
-                "rol": "INVITADO",
-                "permisos": "Catálogo Público y Prueba Temporal Exclusiva 60s",
-                "activo": 1
-            }
-        else:
-            raise HTTPException(status_code=401, detail="Usuario o credenciales no válidas en Amazon RDS.")
+        try:
+            db.registrar_auditoria_rbac(
+                actor=identificador,
+                rol=rol_solicitado,
+                accion="LOGIN_FALLIDO_USUARIO_INEXISTENTE",
+                recurso="Autenticación Plataforma IoT",
+                resultado=f"401 Unauthorized · Usuario '{identificador}' no registrado",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=401, detail="Usuario o credenciales no válidas en la plataforma.")
 
-    # Registro en bitácora de auditoría en Amazon RDS
+    if not usuario_encontrado.get("activo"):
+        try:
+            db.registrar_auditoria_rbac(
+                actor=usuario_encontrado.get("nombre", identificador),
+                rol=str(usuario_encontrado.get("rol", rol_solicitado)),
+                accion="LOGIN_RECHAZADO_CUENTA_INACTIVA",
+                recurso="Autenticación Plataforma IoT",
+                resultado="403 Forbidden · La cuenta se encuentra desactivada (baja lógica)",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=403, detail="Esta cuenta de usuario ha sido desactivada. Contacte al Administrador.")
+
+    # Validar contraseña mediante hash PBKDF2
+    password_hash = usuario_encontrado.get("password_hash")
+    if not verify_password(password, password_hash):
+        try:
+            db.registrar_auditoria_rbac(
+                actor=usuario_encontrado.get("nombre", identificador),
+                rol=rol_solicitado,
+                accion="LOGIN_FALLIDO_PASSWORD_INCORRECTO",
+                recurso="Autenticación Plataforma IoT",
+                resultado=f"401 Unauthorized · Contraseña incorrecta para {identificador}",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=401, detail="Contraseña incorrecta. Verifique sus credenciales.")
+
+    # VALIDACIÓN ESTRICTA: El rol seleccionado DEBE coincidir con el rol real de la cuenta
+    db_rol = str(usuario_encontrado.get("rol") or "").strip().upper()
+    if db_rol != rol_solicitado:
+        try:
+            db.registrar_auditoria_rbac(
+                actor=usuario_encontrado.get("nombre", identificador),
+                rol=db_rol,
+                accion="LOGIN_RECHAZADO_ROL_DISCORDANTE",
+                recurso="Autenticación Plataforma IoT",
+                resultado=f"403 Forbidden · Perfil solicitado ({rol_solicitado}) != Rol real de cuenta ({db_rol})",
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=403,
+            detail=f"Acceso denegado: Tu cuenta tiene perfil '{db_rol}' y no puedes ingresar seleccionando '{rol_solicitado}'."
+        )
+
+    # Generación de token de sesión y registro de acceso exitoso
+    token = generate_session_token()
+    datos_usuario = dict(usuario_encontrado)
+    datos_usuario.pop("password_hash", None)
+    ACTIVE_SESSIONS[token] = {
+        "usuario": datos_usuario,
+        "login_time": datetime.now(timezone.utc).isoformat(),
+    }
+
     try:
         db.registrar_auditoria_rbac(
-            actor=usuario_encontrado.get("nombre", "Usuario"),
-            rol=usuario_encontrado.get("rol", "INVITADO"),
-            accion="LOGIN_INICIO_SESION",
+            actor=datos_usuario.get("nombre", "Usuario"),
+            rol=db_rol,
+            accion="LOGIN_INICIO_SESION_EXITOSO",
             recurso="Plataforma IoT Control/Monitoreo",
-            resultado="200 OK · Sesión iniciada y rol activado"
+            resultado=f"200 OK · Sesión autorizada como {db_rol}",
         )
     except Exception as e:
-        logger.warning(f"No se pudo registrar auditoría en RDS ({e})")
+        logger.warning(f"Auditoría RDS offline: {e}")
 
-    token = f"iot-token-{usuario_encontrado.get('rol', '').lower()}-{usuario_encontrado.get('id_cliente', 0)}"
     return {
         "ok": True,
-        "mensaje": f"Bienvenido/a {usuario_encontrado.get('nombre')}",
-        "usuario": usuario_encontrado,
+        "mensaje": f"Bienvenido/a {datos_usuario.get('nombre')}",
+        "usuario": datos_usuario,
         "token_sesion": token,
-        "timestamp": datetime.now(timezone.utc).isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/auth/logout", tags=["Autenticación 4.3"])
+def cerrar_sesion(payload: dict = Body(default={})):
+    """Invalida la sesión actual del usuario y registra la bitácora de desconexión."""
+    token = str(payload.get("token") or "").strip()
+    usuario_nombre = "Usuario"
+    rol = "USUARIO"
+    if token and token in ACTIVE_SESSIONS:
+        sesion = ACTIVE_SESSIONS.pop(token)
+        usuario_nombre = sesion.get("usuario", {}).get("nombre", "Usuario")
+        rol = sesion.get("usuario", {}).get("rol", "USUARIO")
+
+    try:
+        db.registrar_auditoria_rbac(
+            actor=usuario_nombre,
+            rol=rol,
+            accion="LOGOUT_CIERRE_SESION",
+            recurso="Plataforma IoT Control/Monitoreo",
+            resultado="200 OK · Sesión invalidada y retorno a Login",
+        )
+    except Exception:
+        pass
+
+    return {"ok": True, "mensaje": "Sesión cerrada satisfactoriamente."}
+
+
+# ==============================================================================
+# 6.D GESTIÓN DE USUARIOS POR EL ADMINISTRADOR (ACTIVIDAD 4.3)
+# ==============================================================================
+@app.get("/api/admin/usuarios", tags=["Gestión de Usuarios 4.3"])
+def listar_usuarios_admin(rol: Optional[str] = None, q: Optional[str] = None):
+    """Consulta todos los usuarios registrados con soporte de búsqueda y filtro por rol."""
+    try:
+        db.inicializar_esquema_rbac_admin()
+        usuarios = db.obtener_usuarios_admin(rol_filtro=rol, busqueda=q)
+    except Exception as e:
+        logger.warning(f"Error consultando usuarios en RDS ({e}), filtrando fallback local.")
+        usuarios = []
+        for u in FALLBACK_USUARIOS:
+            c = dict(u)
+            if rol and str(c.get("rol", "")).upper() != rol.upper():
+                continue
+            if q and q.strip().lower() not in (
+                str(c.get("nombre", "")).lower()
+                + str(c.get("username", "")).lower()
+                + str(c.get("correo", "")).lower()
+            ):
+                continue
+            usuarios.append(c)
+
+    # Sanitizar quitando password_hash
+    for u in usuarios:
+        u.pop("password_hash", None)
+
+    return {"ok": True, "usuarios": usuarios, "total": len(usuarios)}
+
+
+@app.post("/api/admin/usuarios", status_code=201, tags=["Gestión de Usuarios 4.3"])
+def registrar_usuario_admin(payload: dict = Body(...)):
+    """Registra un nuevo usuario con hash PBKDF2 en Amazon RDS."""
+    nombre = str(payload.get("nombre") or "").strip()
+    username = str(payload.get("username") or "").strip().lower()
+    correo = str(payload.get("correo") or "").strip().lower()
+    password = str(payload.get("password") or "").strip()
+    rol = str(payload.get("rol") or "USUARIO").strip().upper()
+    activo = int(bool(payload.get("activo", True)))
+
+    if not nombre:
+        raise HTTPException(status_code=400, detail="El nombre completo es obligatorio.")
+    if not username:
+        raise HTTPException(status_code=400, detail="El nombre de usuario es obligatorio.")
+    if not correo:
+        raise HTTPException(status_code=400, detail="El correo electrónico es obligatorio.")
+    if not password and rol != "INVITADO":
+        raise HTTPException(status_code=400, detail="La contraseña inicial es obligatoria para roles no invitados.")
+
+    try:
+        db.inicializar_esquema_rbac_admin()
+        resultado = db.crear_usuario_admin(
+            nombre=nombre,
+            username=username,
+            correo=correo,
+            password=password,
+            rol=rol,
+            activo=activo,
+        )
+        return resultado
+    except Exception as e:
+        logger.warning(f"Error en alta de usuario en RDS ({e}), guardando en memoria local.")
+        nuevo_id = max([u.get("id_usuario", 100) for u in FALLBACK_USUARIOS], default=100) + 1
+        nuevo_user = {
+            "id_usuario": nuevo_id,
+            "id_cliente": nuevo_id,
+            "nombre": nombre,
+            "username": username,
+            "correo": correo,
+            "rol": rol,
+            "permisos": "Control y Monitoreo de Mis Vehículos Asignados",
+            "password_hash": hash_password(password) if password else None,
+            "activo": activo,
+            "fecha_registro": datetime.now(timezone.utc).isoformat(),
+        }
+        FALLBACK_USUARIOS.append(nuevo_user)
+        return {
+            "ok": True,
+            "id_usuario": nuevo_id,
+            "nombre": nombre,
+            "username": username,
+            "correo": correo,
+            "rol": rol,
+            "activo": activo,
+        }
+
+
+@app.put("/api/admin/usuarios/{id_usuario}", tags=["Gestión de Usuarios 4.3"])
+def actualizar_usuario_admin(id_usuario: int, payload: dict = Body(...)):
+    """Modifica información, rol, activación y restablece contraseñas de forma segura."""
+    nombre = str(payload.get("nombre") or "").strip()
+    username = str(payload.get("username") or "").strip().lower()
+    correo = str(payload.get("correo") or "").strip().lower()
+    rol = str(payload.get("rol") or "USUARIO").strip().upper()
+    activo = int(bool(payload.get("activo", True)))
+    password = str(payload.get("password") or "").strip()
+
+    if not nombre or not username or not correo:
+        raise HTTPException(status_code=400, detail="Nombre, nombre de usuario y correo son obligatorios.")
+
+    try:
+        db.inicializar_esquema_rbac_admin()
+        resultado = db.actualizar_usuario_admin(
+            id_usuario=id_usuario,
+            nombre=nombre,
+            username=username,
+            correo=correo,
+            rol=rol,
+            activo=activo,
+            password=password or None,
+        )
+    except Exception as e:
+        logger.warning(f"Error actualizando usuario en RDS ({e}), aplicando en memoria local.")
+        for u in FALLBACK_USUARIOS:
+            if u.get("id_usuario") == id_usuario:
+                u["nombre"] = nombre
+                u["username"] = username
+                u["correo"] = correo
+                u["rol"] = rol
+                u["activo"] = activo
+                if password:
+                    u["password_hash"] = hash_password(password)
+                break
+        resultado = {
+            "ok": True,
+            "id_usuario": id_usuario,
+            "nombre": nombre,
+            "username": username,
+            "correo": correo,
+            "rol": rol,
+            "activo": activo,
+        }
+
+    # Si se desactiva la cuenta, invalidar de inmediato cualquier sesión activa
+    if activo == 0:
+        tokens_a_borrar = [
+            t for t, s in ACTIVE_SESSIONS.items() if s.get("usuario", {}).get("id_usuario") == id_usuario
+        ]
+        for t in tokens_a_borrar:
+            ACTIVE_SESSIONS.pop(t, None)
+
+    return resultado
+
+
+@app.delete("/api/admin/usuarios/{id_usuario}", tags=["Gestión de Usuarios 4.3"])
+def dar_baja_usuario_admin(id_usuario: int):
+    """Ejecuta la baja lógica de un usuario (activo = 0) e invalida sus sesiones."""
+    try:
+        db.inicializar_esquema_rbac_admin()
+        resultado = db.dar_baja_usuario_admin(id_usuario)
+    except Exception as e:
+        logger.warning(f"Error al dar de baja en RDS ({e}), aplicando en memoria local.")
+        for u in FALLBACK_USUARIOS:
+            if u.get("id_usuario") == id_usuario:
+                u["activo"] = 0
+                break
+        resultado = {"ok": True, "id_usuario": id_usuario, "activo": 0}
+
+    # Invalidar sesiones del usuario dado de baja
+    tokens_a_borrar = [
+        t for t, s in ACTIVE_SESSIONS.items() if s.get("usuario", {}).get("id_usuario") == id_usuario
+    ]
+    for t in tokens_a_borrar:
+        ACTIVE_SESSIONS.pop(t, None)
+
+    return {
+        "ok": True,
+        "mensaje": f"Usuario #{id_usuario} dado de baja lógicamente (sesiones revocadas).",
+        "id_usuario": id_usuario,
+        "activo": 0,
     }
 
 

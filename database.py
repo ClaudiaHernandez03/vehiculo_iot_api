@@ -7,9 +7,10 @@
 # ==============================================================================
 
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Optional
 import mysql.connector
 
+from auth_utils import hash_password, verify_password
 from settings import Settings, settings
 
 
@@ -443,15 +444,27 @@ class Database:
                 CREATE TABLE IF NOT EXISTS `usuarios_iot` (
                   `id_usuario` INT NOT NULL AUTO_INCREMENT,
                   `nombre` VARCHAR(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+                  `username` VARCHAR(60) COLLATE utf8mb4_unicode_ci NULL,
                   `correo` VARCHAR(120) COLLATE utf8mb4_unicode_ci NOT NULL,
                   `rol` ENUM('ADMIN', 'USUARIO', 'INVITADO') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'USUARIO',
                   `permisos` VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+                  `password_hash` VARCHAR(255) COLLATE utf8mb4_unicode_ci NULL,
                   `activo` TINYINT(1) NOT NULL DEFAULT 1,
                   `fecha_registro` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                   PRIMARY KEY (`id_usuario`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """
             )
+            # Asegurar columnas username y password_hash si la tabla ya existía
+            for col_sql in [
+                "ALTER TABLE `usuarios_iot` ADD COLUMN `username` VARCHAR(60) NULL AFTER `nombre`",
+                "ALTER TABLE `usuarios_iot` ADD COLUMN `password_hash` VARCHAR(255) NULL AFTER `permisos`",
+            ]:
+                try:
+                    cursor.execute(col_sql)
+                except Exception:
+                    pass
+
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS `asignaciones_vehiculo` (
@@ -482,18 +495,27 @@ class Database:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """
             )
+
+            # Hashes iniciales seguros con PBKDF2-HMAC-SHA256
+            hash_admin = hash_password("admin123")
+            hash_claudia = hash_password("claudia123")
+            hash_demo = hash_password("demo123")
+
             cursor.execute(
                 """
-                INSERT INTO `usuarios_iot` (`id_usuario`, `nombre`, `correo`, `rol`, `permisos`, `activo`) VALUES
-                  (100, 'Administrador General (Empresa IoT)', 'admin@cat320-iot.mx', 'ADMIN', 'CRUD Inventario, Clientes, Asignaciones, Editor DEMO Fábrica, Auditoría Global', 1),
-                  (101, 'Claudia América Hernández (Comprador A)', 'claudia.comprador@empresa-iot.mx', 'USUARIO', 'Control Total y Monitoreo de Mis Vehículos (#1), Editor DEMO Propia (1-4 pasos)', 1),
-                  (102, 'Constructora Industrial del Centro (Comprador B)', 'operaciones@constructora-centro.mx', 'USUARIO', 'Control y Editor DEMO solo en sus unidades asignadas (Aislamiento BOLA/IDOR)', 1),
-                  (103, 'Visitante Sala de Exhibición (Prospecto)', 'exhibicion@cat320-iot.mx', 'INVITADO', 'Catálogo Público y Prueba Temporal Exclusiva 60s (Orugas #9,#11,#2,#4 + Luz #8)', 1)
+                INSERT INTO `usuarios_iot` (`id_usuario`, `nombre`, `username`, `correo`, `rol`, `permisos`, `password_hash`, `activo`) VALUES
+                  (100, 'Administrador General (Empresa IoT)', 'admin', 'admin@cat320-iot.mx', 'ADMIN', 'CRUD Inventario, Clientes, Asignaciones, Editor DEMO Fábrica, Auditoría Global', %s, 1),
+                  (101, 'Claudia América Hernández (Comprador A)', 'claudia', 'claudia.comprador@empresa-iot.mx', 'USUARIO', 'Control Total y Monitoreo de Mis Vehículos (#1), Editor DEMO Propia (1-4 pasos)', %s, 1),
+                  (102, 'Constructora Industrial del Centro (Comprador B)', 'constructora', 'operaciones@constructora-centro.mx', 'USUARIO', 'Control y Editor DEMO solo en sus unidades asignadas (Aislamiento BOLA/IDOR)', %s, 1),
+                  (103, 'Visitante Sala de Exhibición (Prospecto)', 'invitado', 'exhibicion@cat320-iot.mx', 'INVITADO', 'Catálogo Público y Prueba Temporal Exclusiva 60s (Orugas #1,#2,#3,#4 + Luz #10)', %s, 1)
                 ON DUPLICATE KEY UPDATE
                   `nombre` = VALUES(`nombre`),
+                  `username` = COALESCE(`username`, VALUES(`username`)),
                   `rol` = VALUES(`rol`),
-                  `permisos` = VALUES(`permisos`)
-                """
+                  `permisos` = VALUES(`permisos`),
+                  `password_hash` = COALESCE(`password_hash`, VALUES(`password_hash`))
+                """,
+                (hash_admin, hash_claudia, hash_demo, hash_demo),
             )
             cursor.execute(
                 """
@@ -511,7 +533,7 @@ class Database:
         por vehículo y los últimos 20 eventos de la bitácora de auditoría."""
         with self._cursor_session(commit=False, dictionary=True) as cursor:
             cursor.execute(
-                "SELECT id_usuario AS id_cliente, nombre, correo, rol, permisos, activo, fecha_registro "
+                "SELECT id_usuario AS id_cliente, id_usuario, nombre, username, correo, rol, permisos, activo, fecha_registro "
                 "FROM usuarios_iot ORDER BY id_usuario ASC"
             )
             usuarios = [self._json_safe(r) for r in cursor.fetchall()]
@@ -541,6 +563,147 @@ class Database:
                 "asignaciones": asignaciones,
                 "auditoria": auditoria,
             }
+
+    def obtener_usuarios_admin(self, rol_filtro: Optional[str] = None, busqueda: Optional[str] = None) -> list[dict[str, Any]]:
+        """Consulta todos los usuarios registrados en Amazon RDS con soporte de filtros."""
+        with self._cursor_session(commit=False, dictionary=True) as cursor:
+            query = "SELECT id_usuario, id_usuario AS id_cliente, nombre, username, correo, rol, permisos, activo, fecha_registro FROM usuarios_iot WHERE 1=1"
+            params = []
+            if rol_filtro and rol_filtro.upper() in ("ADMIN", "USUARIO", "INVITADO"):
+                query += " AND rol = %s"
+                params.append(rol_filtro.upper())
+            if busqueda and busqueda.strip():
+                query += " AND (nombre LIKE %s OR username LIKE %s OR correo LIKE %s)"
+                term = f"%{busqueda.strip()}%"
+                params.extend([term, term, term])
+            query += " ORDER BY id_usuario ASC"
+            cursor.execute(query, tuple(params))
+            return [self._json_safe(r) for r in cursor.fetchall()]
+
+    def crear_usuario_admin(
+        self,
+        nombre: str,
+        username: str,
+        correo: str,
+        password: str,
+        rol: str = "USUARIO",
+        activo: int = 1,
+        permisos: str = ""
+    ) -> dict[str, Any]:
+        """Registra un nuevo usuario en Amazon RDS con hash seguro de contraseña."""
+        with self._cursor_session(commit=True, dictionary=True) as cursor:
+            p_hash = hash_password(password) if password else None
+            rol_clean = rol.upper() if rol.upper() in ("ADMIN", "USUARIO", "INVITADO") else "USUARIO"
+            if not permisos:
+                if rol_clean == "ADMIN":
+                    permisos = "Acceso Total Administración, Usuarios, Modelos, Unidades, Auditoría"
+                elif rol_clean == "INVITADO":
+                    permisos = "Catálogo Público y Prueba Temporal Exclusiva 60s"
+                else:
+                    permisos = "Control Total y Monitoreo de Mis Vehículos Asignados + Editor DEMO Propia"
+
+            cursor.execute(
+                """
+                INSERT INTO usuarios_iot (nombre, username, correo, rol, permisos, password_hash, activo)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (nombre.strip(), username.strip(), correo.strip(), rol_clean, permisos, p_hash, int(bool(activo)))
+            )
+            nuevo_id = cursor.lastrowid
+            self.registrar_auditoria_rbac(
+                actor="ADMIN",
+                rol="ADMIN",
+                accion="ALTA_USUARIO_ADMIN",
+                recurso=f"Usuario #{nuevo_id} ({username.strip()} - {rol_clean})",
+                resultado="OK · Creado en usuarios_iot con hash seguro"
+            )
+            return {
+                "ok": True,
+                "id_usuario": nuevo_id,
+                "nombre": nombre.strip(),
+                "username": username.strip(),
+                "correo": correo.strip(),
+                "rol": rol_clean,
+                "activo": int(bool(activo))
+            }
+
+    def actualizar_usuario_admin(
+        self,
+        id_usuario: int,
+        nombre: str,
+        username: str,
+        correo: str,
+        rol: str,
+        activo: int,
+        password: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Modifica datos, rol, estado y opcionalmente restablece contraseña con hash seguro."""
+        with self._cursor_session(commit=True, dictionary=True) as cursor:
+            rol_clean = rol.upper() if rol.upper() in ("ADMIN", "USUARIO", "INVITADO") else "USUARIO"
+            if password and password.strip():
+                p_hash = hash_password(password.strip())
+                cursor.execute(
+                    """
+                    UPDATE usuarios_iot
+                    SET nombre = %s, username = %s, correo = %s, rol = %s, activo = %s, password_hash = %s
+                    WHERE id_usuario = %s
+                    """,
+                    (nombre.strip(), username.strip(), correo.strip(), rol_clean, int(bool(activo)), p_hash, id_usuario)
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE usuarios_iot
+                    SET nombre = %s, username = %s, correo = %s, rol = %s, activo = %s
+                    WHERE id_usuario = %s
+                    """,
+                    (nombre.strip(), username.strip(), correo.strip(), rol_clean, int(bool(activo)), id_usuario)
+                )
+
+            self.registrar_auditoria_rbac(
+                actor="ADMIN",
+                rol="ADMIN",
+                accion="EDICION_USUARIO_ADMIN",
+                recurso=f"Usuario #{id_usuario} ({username.strip()})",
+                resultado=f"OK · Rol: {rol_clean}, Activo: {int(bool(activo))}"
+            )
+            return {
+                "ok": True,
+                "id_usuario": id_usuario,
+                "nombre": nombre.strip(),
+                "username": username.strip(),
+                "correo": correo.strip(),
+                "rol": rol_clean,
+                "activo": int(bool(activo))
+            }
+
+    def dar_baja_usuario_admin(self, id_usuario: int) -> dict[str, Any]:
+        """Ejecuta baja lógica (activo = 0) preservando la integridad referencial histórica."""
+        with self._cursor_session(commit=True, dictionary=True) as cursor:
+            cursor.execute("UPDATE usuarios_iot SET activo = 0 WHERE id_usuario = %s", (id_usuario,))
+            self.registrar_auditoria_rbac(
+                actor="ADMIN",
+                rol="ADMIN",
+                accion="BAJA_LOGICA_USUARIO",
+                recurso=f"Usuario #{id_usuario}",
+                resultado="OK · Cuenta desactivada (baja lógica preservada)"
+            )
+            return {"ok": True, "id_usuario": id_usuario, "activo": 0}
+
+    def buscar_usuario_por_login(self, identificador: str) -> Optional[dict[str, Any]]:
+        """Busca un usuario por username o correo electrónico en Amazon RDS."""
+        with self._cursor_session(commit=False, dictionary=True) as cursor:
+            cursor.execute(
+                """
+                SELECT id_usuario, id_usuario AS id_cliente, nombre, username, correo, rol, permisos, password_hash, activo
+                FROM usuarios_iot
+                WHERE LOWER(username) = LOWER(%s) OR LOWER(correo) = LOWER(%s)
+                LIMIT 1
+                """,
+                (identificador.strip(), identificador.strip())
+            )
+            row = cursor.fetchone()
+            return self._json_safe(row) if row else None
 
     def crear_cliente_rbac(self, nombre: str, correo: str) -> dict[str, Any]:
         """Inserta un nuevo cliente comprador (`USUARIO`) en Amazon RDS y registra auditoría."""
