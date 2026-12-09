@@ -184,18 +184,18 @@ int resolverCodigoDesdeNombre(String texto) {
   texto.replace("ú", "u");
 
   if (texto == "detener" || texto == "stop" || texto == "paro" || texto == "detenido") return 0;
-  if (texto == "mover brazo arriba" || texto == "brazo arriba" || texto == "subir brazo") return 1;
-  if (texto == "girar izquierda" || texto == "izquierda")                              return 2;
-  if (texto == "mover brazo abajo" || texto == "brazo abajo" || texto == "bajar brazo") return 3;
+  if (texto == "avanzar" || texto == "adelante")                                       return 1;
+  if (texto == "retroceder" || texto == "atras" || texto == "reversa")                 return 2;
+  if (texto == "girar izquierda" || texto == "izquierda")                              return 3;
   if (texto == "girar derecha" || texto == "derecha")                                  return 4;
-  if (texto == "velocidad")                                                            return 5;
-  if (texto == "sonido" || texto == "claxon" || texto == "bocina")                     return 6;
-  if (texto == "demo")                                                                 return 7;
-  if (texto == "luz" || texto == "luces")                                              return 8;
-  if (texto == "avanzar" || texto == "adelante")                                       return 9;
-  if (texto == "girar torre izquierda" || texto == "torre izquierda")                  return 10;
-  if (texto == "retroceder" || texto == "atras" || texto == "reversa")                 return 11;
-  if (texto == "girar torre derecha" || texto == "torre derecha")                      return 12;
+  if (texto == "mover brazo arriba" || texto == "brazo arriba" || texto == "subir brazo") return 5;
+  if (texto == "mover brazo abajo" || texto == "brazo abajo" || texto == "bajar brazo") return 6;
+  if (texto == "girar torre izquierda" || texto == "torre izquierda")                  return 7;
+  if (texto == "girar torre derecha" || texto == "torre derecha")                      return 8;
+  if (texto == "velocidad")                                                            return 9;
+  if (texto == "luz" || texto == "luces")                                              return 10;
+  if (texto == "sonido" || texto == "claxon" || texto == "bocina")                     return 11;
+  if (texto == "demo")                                                                 return 12;
   return -1;
 }
 
@@ -218,78 +218,76 @@ void ejecutarPorCodigoONombre(int codigo, const String& nombre, unsigned long du
       return;
 
     // -------------------------------------------------------------
-    // SEGUNDO 74HC595 (en cascada):
-    // TERCER optoacoplador (inferior): Q0 = Izquierda, Q1 = Subir brazo,
-    //                                  Q2 = Bajar brazo, Q3 = Derecha.
-    // SEGUNDO optoacoplador (central): Q4 = Sonido, Q5 = Demo,
-    //                                  Q6 = Velocidad, Q7 = Luz.
+    // BLOQUE 1 (1-4): TRACCIÓN / ORUGAS
     // -------------------------------------------------------------
-    case 1: // Subir brazo (Joystick Derecho Arriba) -> 2do 595 Q1
-      Serial.println(F("[CMD #1] Subir brazo -> 2do 595 Q1"));
-      sByte = (1 << 1);
+    case 1: // Avanzar -> 1er 595 Q3
+      Serial.println(F("[CMD #1] Avanzar -> 1er 595 Q3"));
+      pByte = (1 << 3);
       break;
 
-    case 2: // Izquierda (Joystick Izquierdo Izquierda) -> 2do 595 Q0
-      Serial.println(F("[CMD #2] Izquierda -> 2do 595 Q0"));
+    case 2: // Retroceder -> 1er 595 Q4
+      Serial.println(F("[CMD #2] Retroceder -> 1er 595 Q4"));
+      pByte = (1 << 4);
+      break;
+
+    case 3: // Girar izquierda -> 2do 595 Q0
+      Serial.println(F("[CMD #3] Izquierda -> 2do 595 Q0"));
       sByte = (1 << 0);
       break;
 
-    case 3: // Bajar brazo (Joystick Derecho Abajo) -> 2do 595 Q2
-      Serial.println(F("[CMD #3] Bajar brazo -> 2do 595 Q2"));
-      sByte = (1 << 2);
-      break;
-
-    case 4: // Derecha (Joystick Izquierdo Derecha) -> 2do 595 Q3
+    case 4: // Girar derecha -> 2do 595 Q3
       Serial.println(F("[CMD #4] Derecha -> 2do 595 Q3"));
       sByte = (1 << 3);
       break;
 
-    case 5: // Velocidad -> 2do 595 Q6 (pulso 300ms)
-      Serial.println(F("[CMD #5] Velocidad -> 2do 595 Q6 (pulso 300ms)"));
+    // -------------------------------------------------------------
+    // BLOQUE 2 (5-8): BRAZO Y TORRE
+    // -------------------------------------------------------------
+    case 5: // Mover brazo arriba -> 2do 595 Q1
+      Serial.println(F("[CMD #5] Subir brazo -> 2do 595 Q1"));
+      sByte = (1 << 1);
+      break;
+
+    case 6: // Mover brazo abajo -> 2do 595 Q2
+      Serial.println(F("[CMD #6] Bajar brazo -> 2do 595 Q2"));
+      sByte = (1 << 2);
+      break;
+
+    case 7: // Girar torre izquierda -> 1er 595 Q2
+      Serial.println(F("[CMD #7] Girar torre Izquierda -> 1er 595 Q2"));
+      pByte = (1 << 2);
+      break;
+
+    case 8: // Girar torre derecha -> 1er 595 Q1
+      Serial.println(F("[CMD #8] Girar torre Derecha -> 1er 595 Q1"));
+      pByte = (1 << 1);
+      break;
+
+    // -------------------------------------------------------------
+    // BLOQUE 3 (9-12): FUNCIONES AUXILIARES (pulso 300ms)
+    // -------------------------------------------------------------
+    case 9: // Velocidad -> 2do 595 Q6 (pulso 300ms)
+      Serial.println(F("[CMD #9] Velocidad -> 2do 595 Q6 (pulso 300ms)"));
       sByte = (1 << 6);
       esAuxiliarPulso = true;
       break;
 
-    case 6: // Sonido / Música -> 2do 595 Q4 (pulso 300ms para alternar ON/OFF en control)
-      Serial.println(F("[CMD #6] Sonido/Música -> 2do 595 Q4 (pulso 300ms)"));
-      sByte = (1 << 4);
-      esAuxiliarPulso = true;
-      break;
-
-    case 7: // Demo -> 2do 595 Q5 (pulso 300ms)
-      Serial.println(F("[CMD #7] Demo -> 2do 595 Q5 (pulso 300ms)"));
-      sByte = (1 << 5);
-      esAuxiliarPulso = true;
-      break;
-
-    case 8: // Luz -> 2do 595 Q7 (pulso 300ms para alternar ON/OFF en control)
-      Serial.println(F("[CMD #8] Luz -> 2do 595 Q7 (pulso 300ms)"));
+    case 10: // Luz -> 2do 595 Q7 (pulso 300ms para alternar ON/OFF en control)
+      Serial.println(F("[CMD #10] Luz -> 2do 595 Q7 (pulso 300ms)"));
       sByte = (1 << 7);
       esAuxiliarPulso = true;
       break;
 
-    // -------------------------------------------------------------
-    // PRIMER 74HC595 A (según tu último dibujo):
-    // Q4 = Retroceder | Q3 = Avanzar | Q2 = Girar torre Izq | Q1 = Girar torre Der
-    // -------------------------------------------------------------
-    case 9: // Avanzar -> 1er 595 Q3 (cable amarillo del opto superior)
-      Serial.println(F("[CMD #9] Avanzar -> 1er 595 Q3"));
-      pByte = (1 << 3);
+    case 11: // Sonido / Música -> 2do 595 Q4 (pulso 300ms para alternar ON/OFF en control)
+      Serial.println(F("[CMD #11] Sonido/Música -> 2do 595 Q4 (pulso 300ms)"));
+      sByte = (1 << 4);
+      esAuxiliarPulso = true;
       break;
 
-    case 10: // Girar torre Izquierda -> 1er 595 Q2 (cable rosa del opto superior)
-      Serial.println(F("[CMD #10] Girar torre Izquierda -> 1er 595 Q2"));
-      pByte = (1 << 2);
-      break;
-
-    case 11: // Retroceder -> 1er 595 Q4 (cable café del opto superior)
-      Serial.println(F("[CMD #11] Retroceder -> 1er 595 Q4"));
-      pByte = (1 << 4);
-      break;
-
-    case 12: // Girar torre Derecha -> 1er 595 Q1 (cable naranja del opto superior)
-      Serial.println(F("[CMD #12] Girar torre Derecha -> 1er 595 Q1"));
-      pByte = (1 << 1);
+    case 12: // Demo -> 2do 595 Q5 (pulso 300ms)
+      Serial.println(F("[CMD #12] Demo -> 2do 595 Q5 (pulso 300ms)"));
+      sByte = (1 << 5);
+      esAuxiliarPulso = true;
       break;
 
     default:

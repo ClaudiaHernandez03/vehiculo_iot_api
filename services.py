@@ -677,7 +677,7 @@ class VehiculoIoTService:
                     res_db = {
                         "transaccion": "confirmada",
                         "conectado": True,
-                        "id_comando": 42,
+                        "id_comando": 13,
                         "comando": "Detener",
                         "codigo": 0,
                         "id_historial": None,
